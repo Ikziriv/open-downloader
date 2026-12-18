@@ -270,3 +270,87 @@ async fn legacy_add_and_mcp_tools_work_end_to_end() {
     assert!(csv.starts_with("id,name,url,status,priority,downloaded,total,output_path"));
     assert!(csv.contains("hello.txt"));
 }
+
+#[tokio::test]
+async fn extensions_crud_roundtrip() {
+    let out = tempfile::tempdir().unwrap();
+    let ext_dir = tempfile::tempdir().unwrap();
+    let plugins = od_core::PluginManager::load(ext_dir.path());
+
+    let mut reg = FetcherRegistry::with_defaults(reqwest::Client::new());
+    reg.add_interceptor(plugins.as_interceptor());
+    let mgr = TaskManager::new(reg, Arc::new(MemoryTaskStore), 2).unwrap();
+    let state = ApiState::new(mgr, out.path())
+        .with_plugins(plugins)
+        .with_token("ext-tok");
+    let app = router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let api = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+
+    // Initially empty.
+    let initial: Vec<od_core::PluginManifest> = client
+        .get(format!("{api}/api/v1/extensions"))
+        .header("x-od-token", "ext-tok")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(initial.is_empty());
+
+    // Install a manifest.
+    let manifest = json!({
+        "id": "mirror-rewrite",
+        "name": "Mirror Rewrite",
+        "version": "1.0.0",
+        "description": "Rewrite slow mirror URLs",
+        "enabled": true,
+        "matches": ["https://mirror.example.com/*"],
+        "rewrite": { "find": "/slow/", "replace": "/fast/" },
+        "headers": [["x-mirror", "fast"]]
+    });
+    let created = client
+        .post(format!("{api}/api/v1/extensions"))
+        .header("x-od-token", "ext-tok")
+        .json(&manifest)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+
+    // Listed after install.
+    let listed: Vec<od_core::PluginManifest> = client
+        .get(format!("{api}/api/v1/extensions"))
+        .header("x-od-token", "ext-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "mirror-rewrite");
+
+    // Delete returns 204, second delete returns 404.
+    let del1 = client
+        .delete(format!("{api}/api/v1/extensions/mirror-rewrite"))
+        .header("x-od-token", "ext-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del1.status(), 204);
+
+    let del2 = client
+        .delete(format!("{api}/api/v1/extensions/mirror-rewrite"))
+        .header("x-od-token", "ext-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del2.status(), 404);
+}

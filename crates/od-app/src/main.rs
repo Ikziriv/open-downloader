@@ -5,12 +5,11 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Animation, AnimationExt, App, AppContext, Application, AsyncApp, Bounds, Context, FocusHandle,
-    FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Path, PathBuilder,
-    Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions,
-    WeakEntity, Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, point, px,
-    relative, rgb, size,
+    Animation, AnimationExt, App, AppContext, Application, AsyncApp, Bounds, ClipboardItem,
+    Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Path, PathBuilder, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, TitlebarOptions, WeakEntity, Window, WindowAppearance,
+    WindowBounds, WindowOptions, canvas, div, point, px, relative, rgb, size,
 };
 use od_core::{
     AppConfig, CancellationToken, Category, ConnectionQuality, DetectedDownloader, DetectedUrl,
@@ -167,6 +166,105 @@ enum Status {
     Failed(String),
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedRow {
+    id: u64,
+    url: String,
+    name: String,
+    dest: PathBuf,
+    downloaded: u64,
+    total: Option<u64>,
+    state: String,
+    error: Option<String>,
+}
+
+fn history_path() -> PathBuf {
+    od_core::auth_token_path().with_file_name("desktop-history.json")
+}
+
+fn load_history() -> Vec<Row> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(history_path()) else {
+        return Vec::new();
+    };
+    let Ok(saved) = serde_json::from_slice::<Vec<SavedRow>>(&bytes) else {
+        return Vec::new();
+    };
+    saved
+        .into_iter()
+        .map(|s| {
+            let status = match s.state.as_str() {
+                "done" => Status::Done,
+                "failed" => Status::Failed(s.error.unwrap_or_else(|| "failed".into())),
+                // Interrupted active tasks recover safely as Paused.
+                _ => Status::Paused,
+            };
+            let disp_frac = match (&status, s.total) {
+                (Status::Done, _) => 1.0,
+                (_, Some(t)) if t > 0 => (s.downloaded as f32 / t as f32).clamp(0.0, 1.0),
+                _ => 0.0,
+            };
+            Row {
+                spec: DownloadSpec {
+                    id: s.id,
+                    url: s.url,
+                    dest: s.dest,
+                    headers: Vec::new(),
+                },
+                name: s.name,
+                downloaded: s.downloaded,
+                total: s.total,
+                status,
+                cancel: None,
+                speed: 0.0,
+                last_progress: None,
+                disp_frac,
+            }
+        })
+        .collect()
+}
+
+fn save_history(rows: &[Row]) {
+    if cfg!(test) {
+        return;
+    }
+    let saved: Vec<SavedRow> = rows
+        .iter()
+        .map(|r| {
+            let (state, error) = match &r.status {
+                Status::Downloading => ("downloading".into(), None),
+                Status::Paused => ("paused".into(), None),
+                Status::Done => ("done".into(), None),
+                Status::Failed(e) => ("failed".into(), Some(e.clone())),
+            };
+            SavedRow {
+                id: r.spec.id,
+                url: r.spec.url.clone(),
+                name: r.name.clone(),
+                dest: r.spec.dest.clone(),
+                downloaded: r.downloaded,
+                total: r.total,
+                state,
+                error,
+            }
+        })
+        .collect();
+    let path = history_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec_pretty(&saved)
+        && std::fs::write(&tmp, bytes).is_ok()
+        && std::fs::rename(&tmp, &path).is_err()
+    {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 struct Row {
     spec: DownloadSpec,
     name: String,
@@ -276,6 +374,7 @@ struct DownloadsView {
     ninja_queue: Vec<DetectedUrl>,
     last_clipboard: String,
     other_downloaders: Vec<DetectedDownloader>,
+    inspected_id: Option<u64>,
     url_input: String,
     url_focus: FocusHandle,
     search_input: String,
@@ -410,9 +509,15 @@ impl DownloadsView {
             }
         })
         .detach();
+        let restored = load_history();
+        let next_id = restored
+            .iter()
+            .map(|r| r.spec.id + 1)
+            .max()
+            .unwrap_or(0);
         Self {
-            rows: Vec::new(),
-            next_id: 0,
+            rows: restored,
+            next_id,
             client,
             rt,
             tx,
@@ -425,6 +530,7 @@ impl DownloadsView {
             ninja_queue: Vec::new(),
             last_clipboard: String::new(),
             other_downloaders: Vec::new(),
+            inspected_id: None,
             url_input: String::new(),
             url_focus: cx.focus_handle(),
             search_input: String::new(),
@@ -568,6 +674,7 @@ impl DownloadsView {
                     }
                     _ => row.disp_frac,
                 };
+                save_history(&self.rows);
             }
         }
     }
@@ -618,6 +725,7 @@ impl DownloadsView {
             },
         );
         self.launch(0);
+        save_history(&self.rows);
     }
 
     /// (Re)spawn the engine task for `rows[i]`. The journal makes a resume
@@ -659,6 +767,10 @@ impl DownloadsView {
                 t.cancel();
             }
             self.rows.remove(i);
+            if self.inspected_id == Some(id) {
+                self.inspected_id = None;
+            }
+            save_history(&self.rows);
         }
     }
 
@@ -666,6 +778,12 @@ impl DownloadsView {
     fn clear_finished(&mut self) {
         self.rows
             .retain(|r| matches!(r.status, Status::Downloading | Status::Paused));
+        if let Some(id) = self.inspected_id
+            && !self.rows.iter().any(|r| r.spec.id == id)
+        {
+            self.inspected_id = None;
+        }
+        save_history(&self.rows);
     }
 
     fn pause_all(&mut self) {
@@ -3093,11 +3211,153 @@ impl Render for DownloadsView {
                 ))
         });
 
+        let inspector_panel = self
+            .inspected_id
+            .and_then(|id| self.rows.iter().find(|r| r.spec.id == id))
+            .map(|r| {
+                let url_copy = r.spec.url.clone();
+                let dest_open = r.spec.dest.clone();
+                let (proto, _) = protocol_tag(&r.spec.url);
+                let size_str = match r.total {
+                    Some(t) if t > 0 => {
+                        format!("{} / {}", human_bytes(r.downloaded), human_bytes(t))
+                    }
+                    _ => human_bytes(r.downloaded),
+                };
+                div()
+                    .mx_4()
+                    .mb_2p5()
+                    .p_3()
+                    .rounded_xl()
+                    .bg(rgb(th().card))
+                    .border_1()
+                    .border_color(rgb(th().accent))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(rgb(th().accent_soft))
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(th().accent))
+                                            .child(proto),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(r.name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(btn(
+                                        "ins-copy-url",
+                                        "Copy URL",
+                                        th().accent_soft,
+                                        th().accent,
+                                        th().hover,
+                                        cx.listener(move |v, _e, _w, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                url_copy.clone(),
+                                            ));
+                                            v.notice =
+                                                Some((false, "copied URL to clipboard".into()));
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(btn(
+                                        "ins-reveal",
+                                        "Reveal",
+                                        th().elevated,
+                                        th().text,
+                                        th().hover,
+                                        move |_, _, _| open_in_explorer(&dest_open),
+                                    ))
+                                    .child(btn(
+                                        "ins-close",
+                                        "✕",
+                                        th().elevated,
+                                        th().muted,
+                                        th().hover,
+                                        cx.listener(|v, _e, _w, cx| {
+                                            v.inspected_id = None;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(th().muted))
+                            .truncate()
+                            .child(format!("URL: {}", r.spec.url)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(rgb(th().muted))
+                            .child(format!("Dest: {}", r.spec.dest.display()))
+                            .child(format!("{} · {}", r.category().dir_name(), size_str)),
+                    )
+            });
+
         div()
             .flex()
             .size_full()
             .bg(rgb(th().bg))
             .text_color(rgb(th().text))
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, w, cx| {
+                let ks = &ev.keystroke;
+                if ks.modifiers.control {
+                    match ks.key.as_str() {
+                        "k" => {
+                            v.settings_open = false;
+                            v.url_focus.focus(w);
+                            cx.notify();
+                        }
+                        "f" => {
+                            v.settings_open = false;
+                            v.search_focus.focus(w);
+                            cx.notify();
+                        }
+                        "," => {
+                            v.settings_open = !v.settings_open;
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
+                } else if ks.key == "escape" {
+                    v.settings_open = false;
+                    v.speedtest.open = false;
+                    v.inspected_id = None;
+                    cx.notify();
+                }
+            }))
             // Windows' UI face; other platforms keep gpui's default.
             .when(cfg!(target_os = "windows"), |d| {
                 d.font_family("Segoe UI")
@@ -3119,6 +3379,7 @@ impl Render for DownloadsView {
                             .child(stats)
                             .when_some(speed_panel, |d, panel| d.child(panel))
                             .when_some(ninja_bar, |d, bar| d.child(bar))
+                            .when_some(inspector_panel, |d, panel| d.child(panel))
                             .child(header)
                             .child(list)
                     })
@@ -3352,7 +3613,19 @@ fn row_view(row: &Row, phase: f32, cx: &Context<DownloadsView>) -> impl IntoElem
         .bg(rgb(th().card))
         .border_1()
         .border_color(rgb(th().border))
+        .cursor_pointer()
         .hover(|s| s.border_color(rgb(th().border_hover)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |v, _e, _w, cx| {
+                v.inspected_id = if v.inspected_id == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                };
+                cx.notify();
+            }),
+        )
         .child(info)
         .with_animation(
             ("row-in", id),

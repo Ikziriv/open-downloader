@@ -128,6 +128,21 @@ registers the native-messaging host, adds a Start Menu shortcut, and puts
 Not supported (clear errors, not silent breakage): live streams, DRM
 (SAMPLE-AES/Widevine/FairPlay), multi-track remuxing.
 
+## Self-Hosting (Docker) & Extensions (`v0.3.0`)
+
+```bash
+# Run headless daemon + Web Control Center on http://127.0.0.1:19799
+docker compose up -d --build
+
+# Manage declarative URL-rewrite & header-injection extensions (extensions/*.json)
+od ext list
+od ext install my-plugin.json
+od ext remove my-plugin
+
+# Inspect Magnet URIs (infohash, display name, tracker list)
+od resolve "magnet:?xt=urn:btih:...&dn=ubuntu.iso"
+```
+
 ## Testing
 
 ```powershell

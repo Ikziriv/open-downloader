@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/od-core", "crates/od-api", "crates/od-cli"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-2.0-only"
 

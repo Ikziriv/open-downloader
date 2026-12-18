@@ -1,0 +1,15 @@
+services:
+  open-downloader:
+    build: .
+    container_name: open-downloader
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:19799:19799"
+    volumes:
+      - ./downloads:/downloads
+      - od_data:/data
+    environment:
+      - XDG_DATA_HOME=/data
+
+volumes:
+  od_data:

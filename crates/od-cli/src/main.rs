@@ -4,8 +4,9 @@ use std::sync::Arc;
 use od_api::{ApiState, router};
 use od_core::{
     APP_PORT, AppConfig, CancellationToken, DownloadSpec, Event, FetcherRegistry, FileTaskStore,
-    FinishReason, ResolveRequest, Scheduler, SpeedTestConfig, SpeedTestEvent, TaskManager,
-    ThemeMode, auth_token, auth_token_path, filename_from_url, run_speedtest,
+    FinishReason, MagnetFetcher, PluginManager, PluginManifest, ResolveRequest, Scheduler,
+    SpeedTestConfig, SpeedTestEvent, TaskManager, ThemeMode, auth_token, auth_token_path,
+    filename_from_url, run_speedtest,
 };
 use tokio::sync::mpsc;
 
@@ -26,6 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("doctor") => run_doctor_cli().await,
         Some("status") => run_status_cli().await,
         Some("conflict") => run_conflict_cli(&args[1..]),
+        Some("ext") => run_ext_cli(&args[1..]),
         Some("autostart") => run_autostart(&args[1..]),
         Some("-h" | "--help") | None => usage(),
         Some(_) => run_download(args).await,
@@ -430,12 +432,64 @@ fn run_autostart(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn run_ext_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mgr = PluginManager::load(PluginManager::default_dir());
+    match args.first().map(String::as_str) {
+        Some("list") | None => {
+            let list = mgr.list();
+            if list.is_empty() {
+                println!(
+                    "No extensions installed (dir: {}).",
+                    mgr.dir().display()
+                );
+            } else {
+                for p in list {
+                    let state = if p.enabled { "enabled" } else { "disabled" };
+                    println!(
+                        "  - {:<18} v{:<8} [{}]  {}",
+                        p.id, p.version, state, p.name
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some("install") if args.len() == 2 => {
+            let raw = std::fs::read_to_string(&args[1])?;
+            let manifest: PluginManifest = serde_json::from_str(&raw)?;
+            let installed = mgr.install(manifest)?;
+            println!(
+                "Installed extension '{}' v{} into {}",
+                installed.id,
+                installed.version,
+                mgr.dir().display()
+            );
+            Ok(())
+        }
+        Some("remove") if args.len() == 2 => {
+            if mgr.remove(&args[1])? {
+                println!("Removed extension '{}'.", args[1]);
+            } else {
+                eprintln!("Extension '{}' not found.", args[1]);
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        _ => {
+            eprintln!("usage: od ext <list | install <manifest.json> | remove <id>>");
+            std::process::exit(2);
+        }
+    }
+}
+
 async fn run_resolve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let Some(url) = args.first() else {
         eprintln!("usage: od resolve <url>");
         std::process::exit(2);
     };
-    let registry = FetcherRegistry::with_defaults(reqwest::Client::new());
+    let plugins = PluginManager::load(PluginManager::default_dir());
+    let mut registry = FetcherRegistry::with_defaults(reqwest::Client::new());
+    registry.register(Arc::new(MagnetFetcher));
+    registry.add_interceptor(plugins.as_interceptor());
     let (_, resource) = registry.resolve(&ResolveRequest::new(url)).await?;
     println!("{}", serde_json::to_string_pretty(&resource)?);
     Ok(())
@@ -472,7 +526,10 @@ async fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     let token = auth_token()?;
     let store_path = auth_token_path().with_file_name("tasks.json");
-    let registry = FetcherRegistry::with_defaults(reqwest::Client::new());
+    let plugins = PluginManager::load(PluginManager::default_dir());
+    let mut registry = FetcherRegistry::with_defaults(reqwest::Client::new());
+    registry.register(Arc::new(MagnetFetcher));
+    registry.add_interceptor(plugins.as_interceptor());
     let protocols: Vec<String> = registry.protocols().into_iter().map(String::from).collect();
     let store = Arc::new(FileTaskStore::new(&store_path));
     let manager = TaskManager::new(registry, store, concurrency)?;
@@ -480,6 +537,7 @@ async fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = AppConfig::load();
     let state = ApiState::new(manager, &dir)
         .with_config(cfg, Some(AppConfig::default_path()))
+        .with_plugins(plugins)
         .with_token(token)
         .with_protocols(protocols);
     let app = router(state);
@@ -623,6 +681,7 @@ fn usage() -> ! {
     eprintln!("  od doctor");
     eprintln!("  od status");
     eprintln!("  od conflict <scan | stop <id> [--force]>");
+    eprintln!("  od ext <list | install <manifest.json> | remove <id>>");
     eprintln!("  od autostart <enable|disable|status>");
     eprintln!("  od --version");
     std::process::exit(2);

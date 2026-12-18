@@ -14,6 +14,8 @@ pub mod extractors;
 pub mod fetcher;
 mod hls;
 mod journal;
+pub mod magnet;
+pub mod plugin;
 mod probe;
 pub mod retry;
 pub mod smart;
@@ -39,13 +41,16 @@ pub use fetcher::{
     BoxFuture, FetchContext, Fetcher, FetcherRegistry, FileEntry, HttpFetcher, ResolveRequest,
     Resource, ResourceInterceptor, ResourceMeta,
 };
+pub use magnet::{MagnetFetcher, MagnetLink, parse_magnet};
+pub use plugin::{PluginManager, PluginManifest, RewriteRule};
 pub use probe::{
     ProbeInfo, StreamKind, filename_from_url, parse_content_disposition, probe, probe_with_headers,
     sanitize_filename,
 };
 pub use retry::RetryPolicy;
 pub use smart::{
-    SmartPlan, SmartQueue, SmartTaskCandidate, TrafficBandit, TrafficTier, decide_initial_plan,
+    DynamicWorkQueue, SmartPlan, SmartQueue, SmartTaskCandidate, TrafficBandit, TrafficTier,
+    WorkSlice, decide_initial_plan,
 };
 pub use speedtest::{
     ConnectionQuality, SpeedTestConfig, SpeedTestEvent, SpeedTestPhase, SpeedTestReport,

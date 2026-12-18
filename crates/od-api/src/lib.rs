@@ -16,14 +16,14 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
 use od_core::autostart::{self, AutoStartStatus};
 use od_core::{
-    AppConfig, CancellationToken, CreateTaskRequest, Error, ResolveRequest, Resource,
-    SpeedTestConfig, SpeedTestReport, TaskId, TaskManager, TaskPriority, TaskRecord,
-    export_tasks_csv, run_speedtest, sanitize_filename,
+    AppConfig, CancellationToken, CreateTaskRequest, Error, PluginManager, PluginManifest,
+    ResolveRequest, Resource, SpeedTestConfig, SpeedTestReport, TaskId, TaskManager, TaskPriority,
+    TaskRecord, export_tasks_csv, run_speedtest, sanitize_filename,
 };
 use tokio::sync::RwLock;
 use tokio::sync::broadcast::error::RecvError;
@@ -43,6 +43,8 @@ pub struct ApiState {
     pub config: Arc<RwLock<AppConfig>>,
     /// Optional disk path where `PUT /api/v1/config` persists `config.json`.
     pub config_path: Option<PathBuf>,
+    /// Declarative extension / plugin manager (`extensions/*.json`).
+    pub plugins: PluginManager,
 }
 
 impl ApiState {
@@ -57,7 +59,13 @@ impl ApiState {
             protocols: vec!["http".into(), "https".into()],
             config: Arc::new(RwLock::new(cfg)),
             config_path: None,
+            plugins: PluginManager::load(PluginManager::default_dir()),
         }
+    }
+
+    pub fn with_plugins(mut self, plugins: PluginManager) -> Self {
+        self.plugins = plugins;
+        self
     }
 
     pub fn with_config(mut self, cfg: AppConfig, path: Option<PathBuf>) -> Self {
@@ -97,6 +105,11 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/tasks/{id}", get(get_task).delete(remove_task))
         .route("/api/v1/tasks/{id}/pause", post(pause_task))
         .route("/api/v1/tasks/{id}/resume", post(resume_task))
+        .route(
+            "/api/v1/extensions",
+            get(list_extensions).post(install_extension),
+        )
+        .route("/api/v1/extensions/{id}", delete(remove_extension))
         .route("/api/v1/events", get(events_sse))
         .route("/mcp", post(mcp::handle_mcp))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
@@ -567,6 +580,42 @@ async fn legacy_add(
     )
     .await?;
     Ok(Json(rec))
+}
+
+// ---------------------------------------------------------------------------
+// Declarative Extensions (`/api/v1/extensions`)
+
+async fn list_extensions(State(state): State<ApiState>) -> Json<Vec<PluginManifest>> {
+    Json(state.plugins.list())
+}
+
+async fn install_extension(
+    State(state): State<ApiState>,
+    Json(manifest): Json<PluginManifest>,
+) -> Result<(StatusCode, Json<PluginManifest>), ApiError> {
+    let mgr = state.plugins.clone();
+    let installed = tokio::task::spawn_blocking(move || mgr.install(manifest))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok((StatusCode::CREATED, Json(installed)))
+}
+
+async fn remove_extension(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let mgr = state.plugins.clone();
+    let existed = tokio::task::spawn_blocking(move || mgr.remove(&id))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    if existed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "extension not found".into(),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------

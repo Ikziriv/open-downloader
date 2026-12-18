@@ -12,7 +12,9 @@
 //!    the first transfer.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use crate::TaskPriority;
@@ -341,6 +343,115 @@ impl SmartQueue {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 3. Dynamic Tail-Chunk Work-Stealing Queue
+
+/// Active or queued byte range `[start, end]` (inclusive) that supports live
+/// midpoint splitting when another worker becomes idle.
+#[derive(Debug, Clone)]
+pub struct WorkSlice {
+    pub id: u64,
+    pub start: u64,
+    /// Inclusive end byte — may be shrunk atomically when a fast worker steals the tail.
+    pub end: Arc<AtomicU64>,
+    /// Next byte offset to write (progress cursor of the owning worker).
+    pub cursor: Arc<AtomicU64>,
+}
+
+impl WorkSlice {
+    pub fn remaining(&self) -> u64 {
+        let end = self.end.load(AtomicOrdering::Acquire);
+        let cur = self.cursor.load(AtomicOrdering::Acquire);
+        if cur > end { 0 } else { end - cur + 1 }
+    }
+
+    pub fn current_end(&self) -> u64 {
+        self.end.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn advance(&self, bytes: u64) {
+        self.cursor.fetch_add(bytes, AtomicOrdering::Release);
+    }
+}
+
+/// Dynamic chunk queue that hands out initial ranges and splits the largest
+/// in-flight straggler range in half once the pending queue is exhausted.
+pub struct DynamicWorkQueue {
+    pending: VecDeque<WorkSlice>,
+    active: Vec<WorkSlice>,
+    next_id: u64,
+    min_split_size: u64,
+}
+
+impl DynamicWorkQueue {
+    pub fn new(ranges: Vec<(u64, u64)>, min_split_size: u64) -> Self {
+        let mut pending = VecDeque::with_capacity(ranges.len());
+        let mut next_id = 0u64;
+        for (start, end) in ranges {
+            if start <= end {
+                pending.push_back(WorkSlice {
+                    id: next_id,
+                    start,
+                    end: Arc::new(AtomicU64::new(end)),
+                    cursor: Arc::new(AtomicU64::new(start)),
+                });
+                next_id += 1;
+            }
+        }
+        Self {
+            pending,
+            active: Vec::new(),
+            next_id,
+            min_split_size: min_split_size.max(64 * 1024),
+        }
+    }
+
+    /// Claim the next queued slice, or split the largest in-flight straggler
+    /// slice in half if no pending slices remain.
+    pub fn claim_or_steal(&mut self) -> Option<WorkSlice> {
+        if let Some(slice) = self.pending.pop_front() {
+            self.active.push(slice.clone());
+            return Some(slice);
+        }
+
+        // Find the in-flight slice with the largest remaining byte count.
+        let mut best_idx = None;
+        let mut best_rem = 0u64;
+        for (i, s) in self.active.iter().enumerate() {
+            let rem = s.remaining();
+            if rem >= self.min_split_size * 2 && rem > best_rem {
+                best_rem = rem;
+                best_idx = Some(i);
+            }
+        }
+
+        let idx = best_idx?;
+        let victim = &self.active[idx];
+        let cur = victim.cursor.load(AtomicOrdering::Acquire);
+        let old_end = victim.end.load(AtomicOrdering::Acquire);
+        if old_end < cur || (old_end - cur + 1) < self.min_split_size * 2 {
+            return None;
+        }
+        let mid = cur + (old_end - cur) / 2;
+        // Atomically shrink victim's end to `mid`; stolen slice takes `[mid + 1, old_end]`.
+        victim.end.store(mid, AtomicOrdering::Release);
+
+        let stolen = WorkSlice {
+            id: self.next_id,
+            start: mid + 1,
+            end: Arc::new(AtomicU64::new(old_end)),
+            cursor: Arc::new(AtomicU64::new(mid + 1)),
+        };
+        self.next_id += 1;
+        self.active.push(stolen.clone());
+        Some(stolen)
+    }
+
+    pub fn mark_done(&mut self, slice_id: u64) {
+        self.active.retain(|s| s.id != slice_id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,5 +536,24 @@ mod tests {
             decide_initial_plan(Some(500 * 1024 * 1024), true, Some(50 * 1024 * 1024), 16);
         assert_eq!(fast_large.traffic_tier, TrafficTier::High);
         assert_eq!(fast_large.connections, 12);
+    }
+
+    #[test]
+    fn dynamic_queue_splits_straggler_range_cleanly() {
+        let mut q = DynamicWorkQueue::new(vec![(0, 1_000_000 - 1)], 128 * 1024);
+        let first = q.claim_or_steal().expect("initial slice");
+        assert_eq!(first.start, 0);
+        assert_eq!(first.current_end(), 999_999);
+
+        // Worker 1 progresses 100 KB; worker 2 becomes idle and steals the tail.
+        first.advance(100_000);
+        let stolen = q.claim_or_steal().expect("stolen tail slice");
+        assert_eq!(first.current_end() + 1, stolen.start);
+        assert_eq!(stolen.current_end(), 999_999);
+
+        // Combined coverage is exact with zero gap or overlap.
+        let left_len = first.current_end() - first.start + 1;
+        let right_len = stolen.current_end() - stolen.start + 1;
+        assert_eq!(left_len + right_len, 1_000_000);
     }
 }

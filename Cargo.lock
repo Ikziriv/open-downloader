@@ -3735,7 +3735,7 @@ dependencies = [
 
 [[package]]
 name = "od-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "futures",
@@ -3750,19 +3750,20 @@ dependencies = [
 
 [[package]]
 name = "od-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "gpui",
  "od-core",
  "reqwest",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
 [[package]]
 name = "od-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "od-api",
@@ -3774,7 +3775,7 @@ dependencies = [
 
 [[package]]
 name = "od-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "axum",
@@ -3794,7 +3795,7 @@ dependencies = [
 
 [[package]]
 name = "od-nmh"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "od-core",
  "reqwest",
