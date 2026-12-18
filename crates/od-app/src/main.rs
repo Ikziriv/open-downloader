@@ -3692,24 +3692,59 @@ async fn serve_add_endpoint(
     let _ = axum::serve(listener, app).await;
 }
 
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let log_path = od_core::auth_token_path().with_file_name("crash.log");
+        if let Some(dir) = log_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let bt = std::backtrace::Backtrace::force_capture();
+        let entry = format!("=== od-app panic ===\n{info}\n{bt}\n\n");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, entry.as_bytes()));
+        prev(info);
+    }));
+}
+
 fn main() {
+    install_panic_hook();
+
     // The engine runs on tokio; GPUI runs its own executor. Bridge events
     // through the unbounded channel pumped inside the view.
     let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
 
-    // Single instance: the /add port doubles as the instance lock.
-    let listener = rt
-        .block_on(tokio::net::TcpListener::bind(("127.0.0.1", od_core::APP_PORT)))
+    // Dedicated GUI single-instance lock (APP_PORT - 1 = 19798) so `od-app`
+    // can launch cleanly even when the headless `od serve` daemon already
+    // owns APP_PORT (19799).
+    let gui_lock_port = od_core::APP_PORT.saturating_sub(1);
+    let gui_lock = rt
+        .block_on(tokio::net::TcpListener::bind(("127.0.0.1", gui_lock_port)))
         .unwrap_or_else(|_| {
-            eprintln!("Open Downloader is already running");
+            eprintln!("Open Downloader desktop app is already running");
             std::process::exit(0);
         });
-    let token = od_core::auth_token().unwrap_or_default();
+
     let (inbox_tx, inbox_rx) = mpsc::unbounded_channel::<InboxItem>();
-    rt.spawn(serve_add_endpoint(listener, token, inbox_tx));
+    match rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", od_core::APP_PORT))) {
+        Ok(listener) => {
+            let token = od_core::auth_token().unwrap_or_default();
+            rt.spawn(serve_add_endpoint(listener, token, inbox_tx));
+        }
+        Err(_) => {
+            eprintln!(
+                "127.0.0.1:{} already in use (od serve daemon running) — launching desktop UI alongside daemon",
+                od_core::APP_PORT
+            );
+        }
+    }
 
     let rt2 = rt.clone();
     Application::new().run(move |cx: &mut App| {
+        let _keep_gui_lock = &gui_lock;
         let bounds = Bounds::centered(None, size(px(960.0), px(600.0)), cx);
         let client = reqwest::Client::new();
         cx.open_window(

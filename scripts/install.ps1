@@ -43,7 +43,7 @@ if (-not $SkipGui) { $bins += "od-app.exe" }
 foreach ($exe in $bins) {
     $src = Join-Path $root "target\release\$exe"
     if (-not (Test-Path $src)) {
-        throw "$exe not found at $src — run 'cargo build --release' first"
+        throw "$exe not found at $src -- run 'cargo build --release' first"
     }
     Copy-Item $src $binDir -Force
 }
